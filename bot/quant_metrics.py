@@ -469,22 +469,40 @@ def evaluate_all_strategies(
     btc_4h: pd.DataFrame | None = None,
     now_utc: datetime | None = None,
     enforce_daily_window: bool = True,
+    active_strategies: list[str] | set[str] | None = None,
 ) -> list[StrategySignal]:
-    """Evalúa las 4 estrategias activas en orden de prioridad y devuelve las señales válidas."""
+    """Evalúa las estrategias activas en orden de prioridad y devuelve las señales válidas."""
+    allowed = set(active_strategies) if active_strategies is not None else set(STRATEGY_TIERS.keys())
     signals: list[StrategySignal] = []
-    for sig in (
-        evaluate_strat_07(
-            symbol,
-            df_4h,
-            df_1d,
-            now_utc=now_utc,
-            enforce_daily_window=enforce_daily_window,
-            btc_4h=btc_4h,
+    evaluators = [
+        (
+            "strat_07_daily_donchian_20_10",
+            lambda: evaluate_strat_07(
+                symbol,
+                df_4h,
+                df_1d,
+                now_utc=now_utc,
+                enforce_daily_window=enforce_daily_window,
+                btc_4h=btc_4h,
+            ),
         ),
-        evaluate_strat_08(symbol, df_4h, df_1d, btc_4h=btc_4h),
-        evaluate_strat_09(symbol, df_4h, df_1d, btc_4h=btc_4h),
-        evaluate_strat_10(symbol, df_4h, df_1d, btc_4h=btc_4h),
-    ):
+        (
+            "strat_08_4h_volume_ignition",
+            lambda: evaluate_strat_08(symbol, df_4h, df_1d, btc_4h=btc_4h),
+        ),
+        (
+            "strat_09_4h_giro_suelo",
+            lambda: evaluate_strat_09(symbol, df_4h, df_1d, btc_4h=btc_4h),
+        ),
+        (
+            "strat_10_4h_btc_leader_rebound",
+            lambda: evaluate_strat_10(symbol, df_4h, df_1d, btc_4h=btc_4h),
+        ),
+    ]
+    for strat_id, fn in evaluators:
+        if strat_id not in allowed:
+            continue
+        sig = fn()
         if sig is not None:
             signals.append(sig)
     return signals
@@ -496,10 +514,12 @@ def detect_near_miss(
     df_1d: pd.DataFrame,
     open_symbols: set[str],
     btc_4h: pd.DataFrame | None = None,
+    active_strategies: list[str] | set[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Detecta monedas cercanas a activar estrategia excluyendo símbolos ya abiertos."""
+    """Detecta monedas cercanas a activar una estrategia activa excluyendo símbolos ya abiertos."""
     if symbol in open_symbols or len(df_4h) < 65 or len(df_1d) < 55:
         return None
+    allowed = set(active_strategies) if active_strategies is not None else set(STRATEGY_TIERS.keys())
 
     close_4h = float(df_4h["close"].iloc[-1])
     ema20_1d = float(ema(df_1d["close"], 20).iloc[-1])
@@ -511,7 +531,7 @@ def detect_near_miss(
     rsi_min_3 = float(rsi(df_4h["close"], 14).iloc[-3:].min())
 
     # Cerca de strat_07 (a menos de 1.5% del máximo Donchian 20D en tendencia alcista)
-    if ema20_1d > ema50_1d and donchian_high_20 > 0:
+    if "strat_07_daily_donchian_20_10" in allowed and ema20_1d > ema50_1d and donchian_high_20 > 0:
         dist_pct = ((donchian_high_20 - close_4h) / donchian_high_20) * 100.0
         if 0.0 <= dist_pct <= 1.5:
             return {
@@ -520,8 +540,8 @@ def detect_near_miss(
                 "reason": f"A {dist_pct:.2f}% de ruptura Donchian 20D ({donchian_high_20:.4f})",
             }
 
-    # Cerca de strat_08 (sobre EMA50_1D y cerca de ruptura 30 velas con volumen elevado)
-    if close_4h > ema50_1d and high_30_4h > 0:
+    # Cerca de strat_08 (solo si está activa)
+    if "strat_08_4h_volume_ignition" in allowed and close_4h > ema50_1d and high_30_4h > 0:
         dist_pct = ((high_30_4h - close_4h) / high_30_4h) * 100.0
         if -0.5 <= dist_pct <= 1.5 and vol_r >= 2.0:
             return {
@@ -531,7 +551,13 @@ def detect_near_miss(
             }
 
     # Cerca de strat_09 (capitulación extrema en formación esperando vela envolvente)
-    if pd.notna(z_min_3) and pd.notna(rsi_min_3) and z_min_3 < -2.3 and rsi_min_3 < 28.0:
+    if (
+        "strat_09_4h_giro_suelo" in allowed
+        and pd.notna(z_min_3)
+        and pd.notna(rsi_min_3)
+        and z_min_3 < -2.3
+        and rsi_min_3 < 28.0
+    ):
         return {
             "symbol": symbol,
             "strategy_id": "strat_09_4h_giro_suelo",
@@ -539,7 +565,7 @@ def detect_near_miss(
         }
 
     # Cerca de strat_10 (BTC liderando y activo cerca de cruzar EMA12)
-    if btc_4h is not None and len(btc_4h) >= 30:
+    if "strat_10_4h_btc_leader_rebound" in allowed and btc_4h is not None and len(btc_4h) >= 30:
         btc_rsi_min = float(rsi(btc_4h["close"], 14).iloc[-18:].min())
         btc_ema12 = float(ema(btc_4h["close"], 12).iloc[-1])
         btc_ret = _ret_24h_pct(btc_4h)

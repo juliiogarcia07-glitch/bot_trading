@@ -183,6 +183,7 @@ def run_scanner_cycle(
     candidates: list[StrategySignal] = []
     near_misses: list[dict[str, Any]] = []
 
+    active_strategies = limits.get("active_strategies")
     for sym in pairs:
         if sym not in data_4h or sym not in data_1d:
             continue
@@ -193,6 +194,7 @@ def run_scanner_cycle(
             btc_4h=btc_4h,
             now_utc=now,
             enforce_daily_window=True,
+            active_strategies=active_strategies,
         )
         if sigs:
             # Conservar la señal de mayor prioridad para este símbolo
@@ -200,7 +202,12 @@ def run_scanner_cycle(
             candidates.append(best_sig)
         else:
             nm = detect_near_miss(
-                sym, data_4h[sym], data_1d[sym], open_symbols=open_symbols, btc_4h=btc_4h
+                sym,
+                data_4h[sym],
+                data_1d[sym],
+                open_symbols=open_symbols,
+                btc_4h=btc_4h,
+                active_strategies=active_strategies,
             )
             if nm is not None:
                 near_misses.append(nm)

@@ -112,7 +112,7 @@ def fetch_ohlcv_paginated(
         if next_cursor <= cursor:
             break
         cursor = next_cursor
-        if len(batch) < limit:
+        if last_ts >= (now_ms - tf_ms):
             break
         rate_limit_s = max(getattr(exchange, "rateLimit", 100) / 1000.0, 0.05)
         time.sleep(min(rate_limit_s, 0.25))
@@ -233,7 +233,7 @@ def _merge_with_binance_eur_proxy(
         raise ValueError(f"Prohibido proxy que no sea /EUR: {proxy_symbol}")
 
     earliest_needed_ts = pd.Timestamp(target_since_ms, unit="ms", tz="UTC")
-    if not bitvavo_df.empty and bitvavo_df.index[0] <= earliest_needed_ts + pd.Timedelta(days=3):
+    if not bitvavo_df.empty and bitvavo_df.index[0] <= earliest_needed_ts + timedelta(days=3):
         return bitvavo_df
 
     try:
@@ -276,13 +276,20 @@ def ingest_all_pairs(
         symbol_info: dict[str, Any] = {}
         for timeframe, default_days in (("4h", days_4h), ("1d", days_1d)):
             existing = load_ohlcv_arctic(symbol, timeframe, arctic_dir=arctic_dir)
-            if not existing.empty:
+            target_since_dt = now - timedelta(days=default_days)
+            expected_bars = int((default_days * 24 * 3600 * 1000) // TIMEFRAME_MS[timeframe])
+            needs_backfill = use_proxy and (
+                existing.empty
+                or existing.index[0].to_pydatetime() > target_since_dt + timedelta(days=7)
+                or len(existing) < int(expected_bars * 0.85)
+            )
+            if not existing.empty and not needs_backfill:
                 # Re-descargamos las últimas 10 velas para asegurar continuidad sin huecos
                 since_dt = existing.index[-1].to_pydatetime() - timedelta(
                     milliseconds=TIMEFRAME_MS[timeframe] * 10
                 )
             else:
-                since_dt = now - timedelta(days=default_days)
+                since_dt = target_since_dt
             since_ms = int(since_dt.timestamp() * 1000)
 
             try:

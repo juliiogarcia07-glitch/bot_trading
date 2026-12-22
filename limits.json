@@ -20,7 +20,6 @@
   "champion_strategy": "strat_07_daily_donchian_20_10",
   "active_strategies": [
     "strat_07_daily_donchian_20_10",
-    "strat_08_4h_volume_ignition",
     "strat_09_4h_giro_suelo",
     "strat_10_4h_btc_leader_rebound"
   ],
@@ -29,7 +28,8 @@
     "taker_pct": 0.0025,
     "slippage_per_side_pct": 0.0005,
     "roundtrip_cost_pct": 0.006,
-    "stress_roundtrip_cost_pct": 0.012
+    "stress_roundtrip_cost_pct": 0.012,
+    "maker_exit_timeout_seconds": 8
   },
   "risk": {
     "risk_per_trade_pct": 0.02,

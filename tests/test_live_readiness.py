@@ -169,3 +169,155 @@ def test_strat_10_rejects_late_entry_without_exact_ema12_cross() -> None:
     btc_4h, asset_4h, asset_1d = _make_btc_and_asset_frames(exact_cross=False)
     sig = evaluate_strat_10("SOL/EUR", asset_4h, asset_1d, btc_4h=btc_4h)
     assert sig is None
+
+
+def test_strat_08_retired_from_active_strategies() -> None:
+    limits = load_limits()
+    assert "strat_08_4h_volume_ignition" not in limits["active_strategies"]
+    assert set(limits["active_strategies"]) == {
+        "strat_07_daily_donchian_20_10",
+        "strat_09_4h_giro_suelo",
+        "strat_10_4h_btc_leader_rebound",
+    }
+
+
+def test_maker_sell_filled_immediately_uses_maker_fee(tmp_path: Path) -> None:
+    from bot.executor import execute_maker_sell_with_fallback
+
+    class FakeMakerExchange:
+        def __init__(self):
+            self.orders_created = []
+
+        def fetch_order_book(self, symbol, limit=5):
+            return {"bids": [[99.9, 10]], "asks": [[100.0, 10]]}
+
+        def create_order(self, symbol, type, side, amount, price=None, params=None):
+            self.orders_created.append((type, side, amount, price, params))
+            return {"id": "LMT-1", "status": "closed", "filled": amount, "average": price}
+
+    ex = FakeMakerExchange()
+    market_info = {
+        "precision": {"amount": 0.0001, "price": 0.01},
+        "limits": {"amount": {"min": 0.001}, "cost": {"min": 5.0}},
+    }
+    px, qty, fee, tag = execute_maker_sell_with_fallback(
+        ex,
+        "SOL/EUR",
+        1.0,
+        100.0,
+        market_info,
+        maker_fee_pct=0.0015,
+        taker_fee_pct=0.0025,
+        timeout_seconds=1.0,
+        poll_interval=0.0,
+        incidents_path=tmp_path / "inc.md",
+    )
+    assert tag == "MAKER"
+    assert px == 100.0 and qty == 1.0
+    assert abs(fee - 0.15) < 1e-6  # 0.15% Maker
+    assert len(ex.orders_created) == 1
+    assert ex.orders_created[0][0] == "limit"
+    assert ex.orders_created[0][4]["postOnly"] is True
+
+
+def test_maker_sell_timeout_falls_back_to_market(tmp_path: Path) -> None:
+    from bot.executor import execute_maker_sell_with_fallback
+
+    class FakeUnfilledExchange:
+        def __init__(self):
+            self.orders_created = []
+            self.canceled = []
+
+        def fetch_order_book(self, symbol, limit=5):
+            return {"bids": [[99.9, 10]], "asks": [[100.0, 10]]}
+
+        def create_order(self, symbol, type, side, amount, price=None, params=None):
+            self.orders_created.append((type, side, amount, price, params))
+            if type == "limit":
+                return {"id": "LMT-2", "status": "open", "filled": 0.0, "average": None}
+            return {"id": "MKT-1", "status": "closed", "filled": amount, "average": 99.9}
+
+        def fetch_order(self, order_id, symbol):
+            return {"id": order_id, "status": "open", "filled": 0.0, "average": None}
+
+        def cancel_order(self, order_id, symbol, params=None):
+            self.canceled.append(order_id)
+
+    ex = FakeUnfilledExchange()
+    market_info = {
+        "precision": {"amount": 0.0001, "price": 0.01},
+        "limits": {"amount": {"min": 0.001}, "cost": {"min": 5.0}},
+    }
+    px, qty, fee, tag = execute_maker_sell_with_fallback(
+        ex,
+        "SOL/EUR",
+        1.0,
+        100.0,
+        market_info,
+        maker_fee_pct=0.0015,
+        taker_fee_pct=0.0025,
+        timeout_seconds=0.0,
+        poll_interval=0.0,
+        incidents_path=tmp_path / "inc.md",
+    )
+    assert tag == "MARKET_FALLBACK"
+    assert "LMT-2" in ex.canceled
+    assert [o[0] for o in ex.orders_created] == ["limit", "market"]
+    assert px == 99.9 and qty == 1.0
+    assert abs(fee - round(99.9 * 0.0025, 4)) < 1e-6
+
+
+def test_reconcile_native_sl_restores_canceled_order(tmp_path: Path) -> None:
+    from bot.heartbeat import reconcile_native_sl
+
+    class FakeLiveExchange:
+        def __init__(self):
+            self.created_sl = []
+
+        def fetch_order(self, order_id, symbol):
+            return {"id": order_id, "status": "canceled"}
+
+        def fetch_balance(self):
+            return {"free": {"ETH": 0.5}}
+
+        def create_order(self, symbol, type, side, amount, price=None, params=None):
+            self.created_sl.append((symbol, type, side, amount, params))
+            return {"id": "SL-RESTORED-99", "status": "open"}
+
+    ex = FakeLiveExchange()
+    limits = load_limits()
+    limits["mode"] = "LIVE"
+    markets = {
+        "ETH/EUR": {
+            "precision": {"amount": 0.0001, "price": 0.01},
+            "limits": {"amount": {"min": 0.001}, "cost": {"min": 5.0}},
+        }
+    }
+    pos = {
+        "trade_id": "TRD-REC1",
+        "symbol": "ETH/EUR",
+        "strategy_id": "strat_07_daily_donchian_20_10",
+        "qty": 0.5,
+        "entry_price": 2000.0,
+        "stop_loss": 1900.0,
+        "initial_stop_loss": 1900.0,
+        "sl_order_id": "SL-OLD-1",
+        "notional_eur": 1000.0,
+        "risk_eur": 50.0,
+    }
+    status, pnl = reconcile_native_sl(
+        ex,
+        pos,
+        last_price=2010.0,
+        markets=markets,
+        limits=limits,
+        trades_csv_path=tmp_path / "trades.csv",
+        incidents_path=tmp_path / "inc.md",
+        retry_delay_seconds=0.0,
+    )
+    assert status == "RESTORED"
+    assert pnl == 0.0
+    assert pos["sl_order_id"] == "SL-RESTORED-99"
+    assert len(ex.created_sl) == 1
+    assert ex.created_sl[0][1] == "stopLoss"
+

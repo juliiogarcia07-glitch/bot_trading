@@ -134,6 +134,153 @@ def _replace_native_sl_safely(
         return False
 
 
+def reconcile_native_sl(
+    exchange: Any,
+    position: dict[str, Any],
+    last_price: float,
+    markets: dict[str, Any] | None,
+    limits: dict[str, Any],
+    *,
+    trades_csv_path: Path = TRADES_CSV_PATH,
+    incidents_path: Path = INCIDENTS_PATH,
+    retry_delay_seconds: float = 1.0,
+) -> tuple[str, float]:
+    """Reconciliación activa de Stop Loss nativo en Bitvavo (MODE: LIVE).
+
+    Verifica que la orden stopLoss de toda posición LIVE sigue realmente abierta:
+    - Si fue ejecutada ('closed'/'filled'): cierra contablemente como NATIVE_STOP_LOSS.
+    - Si está viva ('open'/'new'/'active'): devuelve ('OK', 0.0).
+    - Si fue cancelada/expirada/desaparecida: intenta recolocarla hasta 2 veces con clamping
+      de saldo libre; si falla tras 2 intentos, cierra a mercado de emergencia para no dejar
+      jamás una posición LIVE desprotegida.
+    """
+    symbol = position["symbol"]
+    cur_sl = float(position["stop_loss"])
+    sl_id = str(position.get("sl_order_id", "")).strip()
+
+    needs_restore = False
+    if not sl_id or sl_id == "PAPER_SL":
+        needs_restore = True
+    else:
+        try:
+            sl_order = exchange.fetch_order(sl_id, symbol)
+            status = str(sl_order.get("status", "")).lower()
+            if status in {"closed", "filled"}:
+                fill_px = float(sl_order.get("average") or sl_order.get("price") or cur_sl)
+                pnl = execute_exit(
+                    position,
+                    fill_px,
+                    "NATIVE_STOP_LOSS",
+                    limits,
+                    sl_already_filled=True,
+                    exchange=exchange,
+                    trades_csv_path=trades_csv_path,
+                )
+                return "CLOSED", pnl
+            if status in {"open", "new", "active"}:
+                return "OK", 0.0
+            # canceled / expired / rejected -> restaurar inmediatamente
+            needs_restore = True
+            log_incident(
+                "WARNING",
+                "heartbeat",
+                f"Reconciliación SL nativo {symbol}: orden {sl_id} en estado '{status}'. Restaurando...",
+                incidents_path,
+            )
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            if any(k in err_msg for k in ("not found", "unknown order", "240", "does not exist")):
+                needs_restore = True
+                log_incident(
+                    "WARNING",
+                    "heartbeat",
+                    f"Reconciliación SL nativo {symbol}: orden {sl_id} no encontrada ({exc}). Restaurando...",
+                    incidents_path,
+                )
+            else:
+                # Error transitorio de red/API: no cancelar ni tocar, reintentar en el próximo ciclo
+                return "OK", 0.0
+
+    if not needs_restore:
+        return "OK", 0.0
+
+    # Comprobar si todavía poseemos saldo libre del activo en Bitvavo
+    base = symbol.split("/")[0]
+    try:
+        bal = exchange.fetch_balance() or {}
+        free_base = float((bal.get("free") or {}).get(base, 0.0))
+    except Exception:
+        return "OK", 0.0
+
+    if free_base <= 1e-12:
+        # El activo ya no está en balance (venta externa o SL ya liquidado)
+        pnl = execute_exit(
+            position,
+            last_price,
+            "RECONCILED_ZERO_BALANCE",
+            limits,
+            sl_already_filled=True,
+            exchange=exchange,
+            trades_csv_path=trades_csv_path,
+        )
+        return "CLOSED", pnl
+
+    market_info = (markets or exchange.load_markets())[symbol]
+    last_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            new_id, clamped_qty, clamped_sl = place_native_sl(
+                exchange,
+                symbol,
+                min(float(position["qty"]), free_base),
+                cur_sl,
+                market_info,
+                mode="LIVE",
+                clamp_free_balance=True,
+            )
+            position["sl_order_id"] = new_id
+            position["qty"] = round(clamped_qty, 8)
+            position["stop_loss"] = round(clamped_sl, 8)
+            log_incident(
+                "WARNING",
+                "heartbeat",
+                f"SL nativo restaurado automáticamente en {symbol}: id={new_id}, SL={clamped_sl}.",
+                incidents_path,
+            )
+            send_telegram(
+                f"RECONCILIACIÓN SL [{symbol}]: la orden Stop Loss previa faltaba y ha sido restaurada automáticamente en {clamped_sl:.6f} EUR.",
+                severity="WARN",
+            )
+            return "RESTORED", 0.0
+        except Exception as exc:
+            last_err = exc
+            if attempt == 0 and retry_delay_seconds > 0:
+                time.sleep(retry_delay_seconds)
+
+    # Falló la restauración tras 2 intentos -> cierre de emergencia inmediato a mercado
+    log_incident(
+        "CRITICAL",
+        "heartbeat",
+        f"EMERGENCY_SL_RECONCILE_FAILED en {symbol}: imposible restaurar SL tras 2 intentos ({last_err}). Cerrando a mercado.",
+        incidents_path,
+    )
+    pnl = execute_exit(
+        position,
+        last_price,
+        f"EMERGENCY_SL_RECONCILE_FAILED: {last_err}",
+        limits,
+        sl_already_filled=False,
+        prefer_maker=False,
+        exchange=exchange,
+        trades_csv_path=trades_csv_path,
+    )
+    send_telegram(
+        f"CIERRE DE EMERGENCIA [{symbol}]: no se pudo restaurar el Stop Loss nativo ({last_err}); posición cerrada a mercado.",
+        severity="CRITICAL",
+    )
+    return "CLOSED", pnl
+
+
 def _evaluate_position_exit_rules(
     position: dict[str, Any],
     last_price: float,
@@ -144,7 +291,7 @@ def _evaluate_position_exit_rules(
     markets: dict[str, Any] | None,
     trades_csv_path: Path,
 ) -> tuple[str, float]:
-    """Evalúa SL, Crisis L3, BE/Trailing, Parcial 50%, TP 100% y Time-Stop.
+    """Evalúa reconciliación SL, Crisis L3, BE/Trailing, Parcial 50%, TP 100% y Time-Stop.
 
     Devuelve (status, realized_pnl_delta) donde status es "OPEN" o "CLOSED".
     """
@@ -170,24 +317,19 @@ def _evaluate_position_exit_rules(
     except (KeyError, ValueError):
         pass
 
-    # 1. Comprobar si saltó el Stop Loss (nativo en LIVE o por precio en PAPER)
-    if mode == "LIVE" and exchange is not None and position.get("sl_order_id"):
-        try:
-            sl_order = exchange.fetch_order(position["sl_order_id"], position["symbol"])
-            if str(sl_order.get("status", "")).lower() == "closed":
-                fill_px = float(sl_order.get("average") or sl_order.get("price") or cur_sl)
-                pnl = execute_exit(
-                    position,
-                    fill_px,
-                    "NATIVE_STOP_LOSS",
-                    limits,
-                    sl_already_filled=True,
-                    exchange=exchange,
-                    trades_csv_path=trades_csv_path,
-                )
-                return "CLOSED", pnl
-        except Exception:
-            pass
+    # 1. Reconciliación activa de Stop Loss nativo en LIVE (o chequeo de precio en PAPER)
+    if mode == "LIVE" and exchange is not None:
+        rec_status, rec_pnl = reconcile_native_sl(
+            exchange,
+            position,
+            last_price,
+            markets,
+            limits,
+            trades_csv_path=trades_csv_path,
+        )
+        if rec_status == "CLOSED":
+            return "CLOSED", rec_pnl
+        cur_sl = float(position["stop_loss"])
     elif last_price <= cur_sl:
         reason = "TRAILING_OR_BE_STOP" if position.get("breakeven_active") else "STOP_LOSS"
         pnl = execute_exit(
@@ -226,6 +368,7 @@ def _evaluate_position_exit_rules(
                     last_price,
                     f"CRISIS_L3: {decision.reason}",
                     limits,
+                    prefer_maker=False,
                     exchange=exchange,
                     trades_csv_path=trades_csv_path,
                 )
@@ -236,7 +379,7 @@ def _evaluate_position_exit_rules(
     be_buffer = float(exit_cfg.get("be_fee_buffer_pct", 0.006))
     trail_mult = float(exit_cfg.get("trailing_r_mult", 1.0))
 
-    # 3. Take Profit completo 100% (strat_10 en +2.0R)
+    # 3. Take Profit completo 100% (strat_10 en +2.0R) usando Maker con respaldo a mercado
     full_tp_r = exit_cfg.get("full_tp_r")
     if full_tp_r is not None and current_r >= float(full_tp_r):
         pnl = execute_exit(
@@ -244,6 +387,7 @@ def _evaluate_position_exit_rules(
             last_price,
             f"FULL_TP_+{full_tp_r}R",
             limits,
+            prefer_maker=True,
             exchange=exchange,
             trades_csv_path=trades_csv_path,
         )

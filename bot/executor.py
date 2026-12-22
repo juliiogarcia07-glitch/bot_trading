@@ -397,6 +397,130 @@ def execute_entry(
     return position
 
 
+def execute_maker_sell_with_fallback(
+    exchange: Any,
+    symbol: str,
+    qty: float,
+    fallback_price: float,
+    market_info: dict[str, Any],
+    *,
+    maker_fee_pct: float = 0.0015,
+    taker_fee_pct: float = 0.0025,
+    timeout_seconds: float = 8.0,
+    poll_interval: float = 1.0,
+    incidents_path: Path = INCIDENTS_PATH,
+) -> tuple[float, float, float, str]:
+    """Intenta cobrar beneficios con orden límite Maker (postOnly, 0,15%) durante
+    `timeout_seconds`; si no se llena completamente, cancela el resto y cierra a mercado (0,25%).
+
+    Devuelve (precio_medio_llenado, cantidad_total_vendida, comision_total_eur, tipo_ejecucion).
+    """
+    r_qty, r_px, ok, msg = round_order_params(qty, fallback_price, market_info)
+    if not ok:
+        raise RuntimeError(f"Salida Maker inválida en {symbol}: {msg}")
+
+    # Consultar mejor ask para colocar postOnly en el mejor nivel sin cruzar el spread
+    limit_px = r_px
+    try:
+        ob = exchange.fetch_order_book(symbol, limit=5)
+        asks = ob.get("asks") or []
+        if asks and float(asks[0][0]) >= fallback_price * 0.999:
+            _, ask_px, ask_ok, _ = round_order_params(r_qty, float(asks[0][0]), market_info)
+            if ask_ok and ask_px > 0:
+                limit_px = ask_px
+    except Exception:
+        pass
+
+    maker_filled = 0.0
+    maker_avg_px = limit_px
+    limit_order_id: str | None = None
+
+    try:
+        limit_order = exchange.create_order(
+            symbol=symbol,
+            type="limit",
+            side="sell",
+            amount=r_qty,
+            price=limit_px,
+            params={"postOnly": True, "operatorId": get_operator_id()},
+        )
+        limit_order_id = str(limit_order.get("id") or "")
+        status = str(limit_order.get("status", "")).lower()
+        maker_filled = float(limit_order.get("filled") or 0.0)
+        if limit_order.get("average"):
+            maker_avg_px = float(limit_order["average"])
+
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        while status not in {"closed", "filled", "canceled", "cancelled", "rejected"}:
+            if time.monotonic() >= deadline:
+                break
+            if poll_interval > 0:
+                time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+            polled = exchange.fetch_order(limit_order_id, symbol)
+            status = str(polled.get("status", "")).lower()
+            maker_filled = float(polled.get("filled") or maker_filled)
+            if polled.get("average"):
+                maker_avg_px = float(polled["average"])
+
+        if status not in {"closed", "filled"} and limit_order_id:
+            try:
+                exchange.cancel_order(
+                    limit_order_id, symbol, params={"operatorId": get_operator_id()}
+                )
+            except Exception as cancel_exc:
+                log_incident(
+                    "WARNING",
+                    "executor",
+                    f"Cancelación límite Maker {limit_order_id} ({symbol}): {cancel_exc}",
+                    incidents_path,
+                )
+            try:
+                final_check = exchange.fetch_order(limit_order_id, symbol)
+                maker_filled = float(final_check.get("filled") or maker_filled)
+                if final_check.get("average"):
+                    maker_avg_px = float(final_check["average"])
+            except Exception:
+                pass
+    except Exception as exc:
+        log_incident(
+            "WARNING",
+            "executor",
+            f"Orden límite Maker rechazada en {symbol}, aplicando respaldo a mercado: {exc}",
+            incidents_path,
+        )
+
+    remaining = max(0.0, r_qty - maker_filled)
+    # Si se llenó prácticamente todo como Maker (remanente inferior al mínimo negociable), terminamos en Maker
+    rem_qty, _, rem_ok, _ = round_order_params(remaining, fallback_price, market_info)
+    if not rem_ok or remaining <= 1e-12:
+        sold = maker_filled if maker_filled > 0 else r_qty
+        fee_eur = round((sold * maker_avg_px) * maker_fee_pct, 4)
+        return maker_avg_px, sold, fee_eur, "MAKER"
+
+    # Respaldo inmediato a mercado por el remanente no llenado
+    mkt_order = exchange.create_order(
+        symbol=symbol,
+        type="market",
+        side="sell",
+        amount=rem_qty,
+        params={"operatorId": get_operator_id()},
+    )
+    mkt_filled = float(mkt_order.get("filled") or rem_qty)
+    mkt_avg_px = float(mkt_order.get("average") or mkt_order.get("price") or fallback_price)
+
+    total_sold = maker_filled + mkt_filled
+    if total_sold <= 0:
+        return mkt_avg_px, rem_qty, round((rem_qty * mkt_avg_px) * taker_fee_pct, 4), "MARKET_FALLBACK"
+
+    weighted_px = ((maker_filled * maker_avg_px) + (mkt_filled * mkt_avg_px)) / total_sold
+    total_fee = round(
+        (maker_filled * maker_avg_px) * maker_fee_pct + (mkt_filled * mkt_avg_px) * taker_fee_pct,
+        4,
+    )
+    exec_mode = "MAKER_PARTIAL_MARKET_FALLBACK" if maker_filled > 0 else "MARKET_FALLBACK"
+    return weighted_px, total_sold, total_fee, exec_mode
+
+
 def execute_partial_tp(
     position: dict[str, Any],
     exit_price: float,
@@ -406,11 +530,15 @@ def execute_partial_tp(
     exchange: Any | None = None,
     trades_csv_path: Path = TRADES_CSV_PATH,
 ) -> tuple[dict[str, Any], float]:
-    """Ejecuta venta parcial del 50%, registra PARTIAL_TP (<trade_id>-PT) y recoloca SL nativo."""
+    """Ejecuta venta parcial del 50% (Maker con respaldo a mercado en LIVE),
+    registra PARTIAL_TP (<trade_id>-PT) y recoloca SL nativo.
+    """
     mode = str(limits.get("mode", "PAPER")).upper()
     fees_cfg = limits.get("fees", {})
-    one_side_fee = float(fees_cfg.get("taker_pct", 0.0025))
+    maker_fee = float(fees_cfg.get("maker_pct", 0.0015))
+    taker_fee = float(fees_cfg.get("taker_pct", 0.0025))
     one_side_slip = float(fees_cfg.get("slippage_per_side_pct", 0.0005))
+    maker_timeout = float(fees_cfg.get("maker_exit_timeout_seconds", 8.0))
 
     symbol = position["symbol"]
     total_qty = float(position["qty"])
@@ -419,24 +547,23 @@ def execute_partial_tp(
     entry_price = float(position["entry_price"])
     init_sl = float(position["initial_stop_loss"])
     one_r = max(entry_price - init_sl, 1e-9)
+    exec_tag = "PAPER"
 
     if mode == "LIVE":
         ex = exchange or get_bitvavo_client(require_auth=True)
         markets = ex.load_markets()
         market_info = markets[symbol]
         cancel_native_sl(ex, symbol, position.get("sl_order_id", ""), mode="LIVE")
-        r_sell, _, ok, msg = round_order_params(sell_qty, exit_price, market_info)
-        if not ok:
-            raise RuntimeError(f"Parcial 50% inválido en {symbol}: {msg}")
-        order = ex.create_order(
-            symbol=symbol,
-            type="market",
-            side="sell",
-            amount=r_sell,
-            params={"operatorId": get_operator_id()},
+        fill_exit, sold, exit_fee, exec_tag = execute_maker_sell_with_fallback(
+            ex,
+            symbol,
+            sell_qty,
+            exit_price,
+            market_info,
+            maker_fee_pct=maker_fee,
+            taker_fee_pct=taker_fee,
+            timeout_seconds=maker_timeout,
         )
-        fill_exit = float(order.get("average") or order.get("price") or exit_price)
-        sold = float(order.get("filled") or r_sell)
         sl_id, clamped_rem, clamped_sl = place_native_sl(
             ex,
             symbol,
@@ -452,10 +579,10 @@ def execute_partial_tp(
         position["stop_loss"] = round(clamped_sl, 8)
     else:
         fill_exit = exit_price * (1.0 - one_side_slip)
+        exit_fee = (sell_qty * fill_exit) * taker_fee
         position["stop_loss"] = round(max(float(position["stop_loss"]), new_sl_price), 8)
 
     half_entry_fee = float(position.get("entry_fee_eur", 0.0)) * 0.5
-    exit_fee = (sell_qty * fill_exit) * one_side_fee
     total_fees = round(half_entry_fee + exit_fee, 4)
     realized_pnl = round((fill_exit - entry_price) * sell_qty - total_fees, 2)
     r_mult = round((fill_exit - entry_price) / one_r, 2)
@@ -489,12 +616,12 @@ def execute_partial_tp(
             "analyst_regime": position.get("analyst_regime", ""),
             "analyst_confidence": position.get("analyst_confidence", ""),
             "skeptic_verdict": "PASS",
-            "reason_and_version": f"Parcial 50% en +{r_mult:.2f}R",
+            "reason_and_version": f"Parcial 50% en +{r_mult:.2f}R ({exec_tag})",
         },
         csv_path=trades_csv_path,
     )
     send_telegram(
-        f"PARCIAL 50% [{mode}] {symbol} en +{r_mult:.2f}R | PnL realizado: {realized_pnl:+.2f} EUR | "
+        f"PARCIAL 50% [{mode}/{exec_tag}] {symbol} en +{r_mult:.2f}R | PnL realizado: {realized_pnl:+.2f} EUR | "
         f"Nuevo SL sobre 50% restante: {position['stop_loss']:.6f}",
         severity="TRADE",
     )
@@ -508,21 +635,28 @@ def execute_exit(
     limits: dict[str, Any],
     *,
     sl_already_filled: bool = False,
+    prefer_maker: bool = False,
     exchange: Any | None = None,
     trades_csv_path: Path = TRADES_CSV_PATH,
     run_postmortem: bool = True,
 ) -> float:
-    """Cierra la posición restante, registra CLOSED en bot/trades.csv y envía Post-Mortem L5."""
+    """Cierra la posición restante (Maker con respaldo solo si prefer_maker=True en TP),
+    registra CLOSED en bot/trades.csv y envía Post-Mortem L5.
+    """
     mode = str(limits.get("mode", "PAPER")).upper()
     fees_cfg = limits.get("fees", {})
-    one_side_fee = float(fees_cfg.get("taker_pct", 0.0025))
+    maker_fee = float(fees_cfg.get("maker_pct", 0.0015))
+    taker_fee = float(fees_cfg.get("taker_pct", 0.0025))
     one_side_slip = float(fees_cfg.get("slippage_per_side_pct", 0.0005))
+    maker_timeout = float(fees_cfg.get("maker_exit_timeout_seconds", 8.0))
 
     symbol = position["symbol"]
     qty = float(position["qty"])
     entry_price = float(position["entry_price"])
     init_sl = float(position["initial_stop_loss"])
     one_r = max(entry_price - init_sl, 1e-9)
+    exit_fee: float | None = None
+    exec_tag = ""
 
     if mode == "LIVE" and not sl_already_filled:
         ex = exchange or get_bitvavo_client(require_auth=True)
@@ -531,26 +665,41 @@ def execute_exit(
         cancel_native_sl(ex, symbol, position.get("sl_order_id", ""), mode="LIVE")
         base = symbol.split("/")[0]
         free_base = float((ex.fetch_balance().get("free") or {}).get(base, qty))
-        r_qty, _, ok, msg = round_order_params(min(qty, free_base), exit_price, market_info)
-        if not ok:
-            raise RuntimeError(f"Cierre inválido en {symbol}: {msg}")
-        order = ex.create_order(
-            symbol=symbol,
-            type="market",
-            side="sell",
-            amount=r_qty,
-            params={"operatorId": get_operator_id()},
-        )
-        fill_exit = float(order.get("average") or order.get("price") or exit_price)
-        qty = float(order.get("filled") or r_qty)
+        target_qty = min(qty, free_base)
+        if prefer_maker:
+            fill_exit, qty, exit_fee, exec_tag = execute_maker_sell_with_fallback(
+                ex,
+                symbol,
+                target_qty,
+                exit_price,
+                market_info,
+                maker_fee_pct=maker_fee,
+                taker_fee_pct=taker_fee,
+                timeout_seconds=maker_timeout,
+            )
+        else:
+            r_qty, _, ok, msg = round_order_params(target_qty, exit_price, market_info)
+            if not ok:
+                raise RuntimeError(f"Cierre inválido en {symbol}: {msg}")
+            order = ex.create_order(
+                symbol=symbol,
+                type="market",
+                side="sell",
+                amount=r_qty,
+                params={"operatorId": get_operator_id()},
+            )
+            fill_exit = float(order.get("average") or order.get("price") or exit_price)
+            qty = float(order.get("filled") or r_qty)
     else:
         fill_exit = exit_price if sl_already_filled else exit_price * (1.0 - one_side_slip)
 
     entry_fee = float(position.get("entry_fee_eur", 0.0))
-    exit_fee = (qty * fill_exit) * one_side_fee
+    if exit_fee is None:
+        exit_fee = (qty * fill_exit) * taker_fee
     total_fees = round(entry_fee + exit_fee, 4)
     realized_pnl = round((fill_exit - entry_price) * qty - total_fees, 2)
     r_mult = round((fill_exit - entry_price) / one_r, 2)
+    reason_final = f"{exit_reason} ({exec_tag})" if exec_tag else exit_reason
 
     record = {
         "trade_id": position["trade_id"],
@@ -573,7 +722,7 @@ def execute_exit(
         "analyst_regime": position.get("analyst_regime", ""),
         "analyst_confidence": position.get("analyst_confidence", ""),
         "skeptic_verdict": "PASS",
-        "reason_and_version": exit_reason,
+        "reason_and_version": reason_final,
     }
     append_trade_csv(record, csv_path=trades_csv_path)
 
