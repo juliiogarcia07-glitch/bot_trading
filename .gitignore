@@ -1,0 +1,27 @@
+# Secretos y entorno local
+.env
+.env.*
+!.env.example
+
+# Estado vivo e interruptor físico
+state.json
+KILL
+
+# Base de datos binaria LMDB y cachés de ejecución
+data/arctic/
+data/*.json
+
+# Bloqueos, temporales y entornos virtuales
+*.lock
+*.tmp
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+Thumbs.db
+
+# Documentos personales o PDFs locales de referencia
+*.pdf

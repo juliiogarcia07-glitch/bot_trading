@@ -1,0 +1,9 @@
+[Unit]
+Description=Timer Ingesta Noticias RSS Horario (*:00:00 UTC)
+
+[Timer]
+OnCalendar=*-*-* *:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

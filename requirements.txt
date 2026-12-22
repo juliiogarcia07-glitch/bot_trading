@@ -1,0 +1,14 @@
+ccxt>=4.4.0
+pandas>=2.2.0
+numpy>=1.26.0
+arcticdb>=4.5.0
+google-genai>=1.0.0
+pydantic>=2.7.0
+filelock>=3.14.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+requests>=2.32.0
+feedparser>=6.0.11
+python-dotenv>=1.0.1
+pytest>=8.2.0
+tzdata>=2024.1

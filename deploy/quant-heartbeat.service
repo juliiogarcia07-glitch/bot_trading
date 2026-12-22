@@ -1,0 +1,16 @@
+[Unit]
+Description=Quant Desk Spot 1x - Demonio Vigilante Heartbeat (15s/60s)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__APP_DIR__
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__APP_DIR__/.venv/bin/python -m bot.heartbeat
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Timer Escáner 4h (00,04,08,12,16,20:00:15 UTC)
+
+[Timer]
+OnCalendar=*-*-* 00,04,08,12,16,20:00:15 UTC
+Persistent=false
+
+[Install]
+WantedBy=timers.target

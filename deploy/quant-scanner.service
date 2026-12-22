@@ -1,0 +1,11 @@
+[Unit]
+Description=Quant Desk Spot 1x - Escáner Cuantitativo 4h
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=__USER__
+WorkingDirectory=__APP_DIR__
+Environment=PYTHONUNBUFFERED=1
+TimeoutStartSec=300
+ExecStart=__APP_DIR__/.venv/bin/python -m bot.scanner

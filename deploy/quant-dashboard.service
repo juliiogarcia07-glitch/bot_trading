@@ -1,0 +1,15 @@
+[Unit]
+Description=Quant Desk Spot 1x - Panel Web FastAPI (127.0.0.1:8080)
+After=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__APP_DIR__
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__APP_DIR__/.venv/bin/uvicorn bot.dashboard:app --host 127.0.0.1 --port 8080 --workers 1
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

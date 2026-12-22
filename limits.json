@@ -1,0 +1,106 @@
+{
+  "mode": "PAPER",
+  "paper_initial_balance_eur": 500.0,
+  "exchange": "bitvavo",
+  "quote_currency": "EUR",
+  "pairs": [
+    "BTC/EUR",
+    "ETH/EUR",
+    "SOL/EUR",
+    "SUI/EUR",
+    "XRP/EUR",
+    "ADA/EUR",
+    "AVAX/EUR",
+    "LINK/EUR",
+    "DOT/EUR",
+    "NEAR/EUR",
+    "LTC/EUR",
+    "UNI/EUR"
+  ],
+  "champion_strategy": "strat_07_daily_donchian_20_10",
+  "active_strategies": [
+    "strat_07_daily_donchian_20_10",
+    "strat_08_4h_volume_ignition",
+    "strat_09_4h_giro_suelo",
+    "strat_10_4h_btc_leader_rebound"
+  ],
+  "fees": {
+    "maker_pct": 0.0015,
+    "taker_pct": 0.0025,
+    "slippage_per_side_pct": 0.0005,
+    "roundtrip_cost_pct": 0.006,
+    "stress_roundtrip_cost_pct": 0.012
+  },
+  "risk": {
+    "risk_per_trade_pct": 0.02,
+    "max_position_pct": 0.30,
+    "max_open_positions": 3,
+    "max_aggregate_risk_pct": 0.06,
+    "max_correlated_positions": 2,
+    "correlation_threshold": 0.70,
+    "correlation_window_bars": 60,
+    "max_spread_pct": 0.003,
+    "max_daily_loss_pct": -0.03,
+    "dd_half_size_pct": -0.05,
+    "dd_champion_only_pct": -0.10,
+    "dd_kill_switch_pct": -0.15,
+    "min_order_notional_eur": 5.0,
+    "min_partial_notional_eur": 20.0,
+    "crisis_15m_drop_pct": -0.04,
+    "crisis_cooldown_minutes": 15
+  },
+  "macro": {
+    "block_before_minutes": 30,
+    "block_after_minutes": 30,
+    "cooldown_after_minutes": 15,
+    "cooldown_size_multiplier": 0.50
+  },
+  "ai": {
+    "min_analyst_confidence": 0.75,
+    "min_analyst_quality": 2,
+    "skeptic_max_tokens": 120,
+    "learning_max_words": 180
+  },
+  "exits": {
+    "strat_07_daily_donchian_20_10": {
+      "be_trigger_r": 1.0,
+      "be_fee_buffer_pct": 0.006,
+      "trailing_r_mult": 1.0,
+      "partial_tp_r": 2.0,
+      "partial_tp_fraction": 0.50,
+      "full_tp_r": null,
+      "time_stop_candles": null,
+      "time_stop_min_r": null
+    },
+    "strat_08_4h_volume_ignition": {
+      "be_trigger_r": 1.0,
+      "be_fee_buffer_pct": 0.006,
+      "trailing_r_mult": 1.0,
+      "partial_tp_r": 2.0,
+      "partial_tp_fraction": 0.50,
+      "full_tp_r": null,
+      "time_stop_candles": 24,
+      "time_stop_min_r": 1.0
+    },
+    "strat_09_4h_giro_suelo": {
+      "be_trigger_r": 1.0,
+      "be_fee_buffer_pct": 0.006,
+      "trailing_r_mult": 1.0,
+      "partial_tp_r": 1.5,
+      "partial_tp_fraction": 0.50,
+      "full_tp_r": null,
+      "time_stop_candles": 24,
+      "time_stop_min_r": 1.0
+    },
+    "strat_10_4h_btc_leader_rebound": {
+      "be_trigger_r": 0.9,
+      "be_fee_buffer_pct": 0.006,
+      "trailing_r_mult": 0.9,
+      "partial_tp_r": null,
+      "partial_tp_fraction": 0.0,
+      "full_tp_r": 2.0,
+      "time_stop_candles": 18,
+      "time_stop_min_r": 0.8
+    }
+  }
+}
